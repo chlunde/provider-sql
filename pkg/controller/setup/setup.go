@@ -145,11 +145,8 @@ func Setup(mgr ctrl.Manager, o xpcontroller.Options, cfg ControllerConfig) error
 		// no full Secret informer is started, so Secret data never lands in memory.
 		b = b.WatchesMetadata(&corev1.Secret{}, h)
 	}
-	// When the global bucket is empty, the wrapper returns RequeueAfter,
-	// and controller-runtime then Forgets the item, so a failing MR's backoff resets to 1s.
-	// A dozen MRs with bad credentials keep the bucket empty and retry several times a second.
-	// Here each retry is a failed DB login, which can trip lockout policies (see #510).
-	if err := b.Complete(limited(cfg.GVK.Kind, r)); err != nil {
+	// Each retry of a failing MR is a DB login, so the backoff must survive throttling or retries can trip lockout policies.
+	if err := b.Complete(Throttle(limited(cfg.GVK.Kind, r), o.GlobalRateLimiter)); err != nil {
 		return fmt.Errorf("cannot setup %s controller: %w", cfg.GVK.Kind, err)
 	}
 	return nil
