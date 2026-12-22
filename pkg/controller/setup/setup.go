@@ -20,11 +20,13 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"sync"
 	"time"
 
 	xpcontroller "github.com/crossplane/crossplane-runtime/v2/pkg/controller"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/event"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/feature"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/ratelimiter"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/statemetrics"
@@ -75,6 +77,28 @@ func limited(kind string, r reconcile.Reconciler) reconcile.Reconciler {
 			return reconcile.Result{RequeueAfter: c.Retry}, nil
 		}
 		return res, err
+	})
+}
+
+// rated applies the global rate limiter l and the per-server limits to r.
+// A resource waiting for a server slot retries several times a second.
+// Only its first attempt uses a token. Otherwise, retries on one full
+// server could use all the tokens available to resources on other servers.
+func rated(kind string, r reconcile.Reconciler, l ratelimiter.RateLimiter) reconcile.Reconciler {
+	var waiting sync.Map // Requests that found no free slot.
+	free := limited(kind, reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+		res, err := r.Reconcile(ctx, req)
+		if xsql.FoundNoSlot(ctx) {
+			waiting.Store(req, nil)
+		}
+		return res, err
+	}))
+	throttled := Throttle(free, l)
+	return reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+		if _, ok := waiting.LoadAndDelete(req); ok {
+			return free.Reconcile(ctx, req)
+		}
+		return throttled.Reconcile(ctx, req)
 	})
 }
 
@@ -146,7 +170,7 @@ func Setup(mgr ctrl.Manager, o xpcontroller.Options, cfg ControllerConfig) error
 		b = b.WatchesMetadata(&corev1.Secret{}, h)
 	}
 	// Each retry of a failing MR is a DB login, so the backoff must survive throttling or retries can trip lockout policies.
-	if err := b.Complete(Throttle(limited(cfg.GVK.Kind, r), o.GlobalRateLimiter)); err != nil {
+	if err := b.Complete(rated(cfg.GVK.Kind, r, o.GlobalRateLimiter)); err != nil {
 		return fmt.Errorf("cannot setup %s controller: %w", cfg.GVK.Kind, err)
 	}
 	return nil

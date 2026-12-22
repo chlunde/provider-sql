@@ -196,6 +196,46 @@ func TestLimitedComesBack(t *testing.T) {
 	})
 }
 
+// tokens is a rate limiter that counts requests and never delays them.
+type tokens struct {
+	fixedDelay
+	n int
+}
+
+func (l *tokens) When(string) time.Duration { l.n++; return 0 }
+
+// TestFullServerUsesOneToken checks that a resource uses only one token
+// from the global rate limiter while waiting for a slot.
+func TestFullServerUsesOneToken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		name, s, l := server(), &fakeServer{}, &tokens{}
+		start(t.Context(), xsql.MaxSessions, "Role", func(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
+			_, _ = query(ctx, name, s)
+			time.Sleep(time.Minute)
+			return reconcile.Result{}, nil
+		})
+		var last error
+		r := rated("Role", reconcile.Func(func(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
+			_, last = query(ctx, name, s)
+			return reconcile.Result{}, nil
+		}), l)
+		a, b := reconcile.Request{}, reconcile.Request{}
+		a.Name, b.Name = "a", "b"
+		check := func(step string, req reconcile.Request, conflict bool, want int) {
+			t.Helper()
+			if _, err := r.Reconcile(t.Context(), req); err != nil || kerrors.IsConflict(last) != conflict || l.n != want {
+				t.Errorf("%s: errors %v and %v, %d tokens, want conflict %v and %d tokens", step, err, last, l.n, conflict, want)
+			}
+		}
+		check("full", a, true, 1)
+		check("still full", a, true, 1)
+		check("another resource", b, true, 2)
+		time.Sleep(2 * time.Minute)
+		check("free", a, false, 2)
+		check("next poll", a, false, 3)
+	})
+}
+
 // TestStatusWriteFreesPlace checks that a slow API server cannot
 // hold a slot during status.update, the last write.
 func TestStatusWriteFreesPlace(t *testing.T) {

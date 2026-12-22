@@ -1,6 +1,6 @@
 # Reconcile rate and concurrency
 
-Two provider flags control how hard provider-sql works the database servers and the Kubernetes API server.
+Three provider flags control the load that provider-sql places on database servers and the Kubernetes API server.
 
 `--max-reconcile-rate` (default `10`) caps reconciles per second across all managed resource controllers,
 with bursts of up to 10 times that rate.
@@ -12,7 +12,10 @@ Every retry is a database login, so this keeps a handful of broken resources fro
 `--max-concurrent-reconciles` (default `32`) sets how many resources each controller reconciles at the same time.
 A reconcile waiting for its turn counts toward that limit.
 
-The provider refuses to start if either value is 0 or less.
+`--max-sessions-per-server` (default `7`) sets how many resources may use one database server (`host:port`) at the same time.
+A resource waiting for a free slot on its server retries in less than a second. These retries do not count toward `--max-reconcile-rate`.
+
+The provider refuses to start if `--max-reconcile-rate` or `--max-concurrent-reconciles` is 0 or less.
 
 Set them through a `DeploymentRuntimeConfig`:
 
@@ -34,6 +37,10 @@ spec:
                 - --max-concurrent-reconciles=20
 ```
 
-Lower `--max-reconcile-rate` to protect a small database server.
+Raise `--max-reconcile-rate` for a large installation.
+The provider schedules each resource for a check once per `--poll` interval.
+With the defaults (`10` per second, `--poll=10m`), the provider cannot check more than 6000 resources every 10 minutes.
+Creating 1000 resources at once takes several minutes.
+Lower `--max-sessions-per-server` to protect a small database server.
 Raise `--max-concurrent-reconciles` when reconciles are slow, for example against a remote server,
 and the rate limit is not what holds them back.

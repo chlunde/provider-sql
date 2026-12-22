@@ -46,6 +46,7 @@ type Caller struct {
 	Kind  string
 	Retry time.Duration // A nonzero delay overrides the usual backoff.
 	held  []chan struct{}
+	full  bool  // The server had no free slot.
 	err   error // A login error prevents further logins in this reconcile.
 }
 
@@ -69,6 +70,13 @@ func Free(ctx context.Context) {
 	if c, ok := ctx.Value(callerKey{}).(*Caller); ok {
 		c.Free()
 	}
+}
+
+// FoundNoSlot reports whether the reconcile in ctx found no free slot
+// on its server.
+func FoundNoSlot(ctx context.Context) bool {
+	c, ok := ctx.Value(callerKey{}).(*Caller)
+	return ok && c.full
 }
 
 // Open is sql.OpenDB for one session, under limits shared by all resources:
@@ -157,6 +165,7 @@ func (c *Caller) take(server string) error {
 			c.held = append(c.held, ch[1])
 		case <-late:
 			c.Free()
+			c.full = true
 			c.Retry = 200*time.Millisecond + rand.N(300*time.Millisecond) //nolint:gosec // not security
 			return kerrors.NewConflict(schema.GroupResource{Resource: "sessions"}, server, errors.New("all session slots are in use"))
 		}
