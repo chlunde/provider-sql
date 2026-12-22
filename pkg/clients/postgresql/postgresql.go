@@ -183,7 +183,7 @@ func (c postgresDB) ExecTx(ctx context.Context, ql []xsql.Query) error {
 
 	defer d.Close() //nolint:errcheck
 
-	return execTx(ctx, d, ql)
+	return xsql.HideClientPort(execTx(ctx, d, ql))
 }
 
 // execTx runs ql in one transaction on d.
@@ -212,7 +212,7 @@ func (c postgresDB) Exec(ctx context.Context, q xsql.Query) error {
 	defer d.Close() //nolint:errcheck
 
 	_, err = d.ExecContext(ctx, q.String, q.Parameters...)
-	return err
+	return xsql.HideClientPort(err)
 }
 
 // Query the supplied query.
@@ -224,7 +224,7 @@ func (c postgresDB) Query(ctx context.Context, q xsql.Query) (*sql.Rows, error) 
 	defer d.Close() //nolint:errcheck
 
 	rows, err := d.QueryContext(ctx, q.String, q.Parameters...)
-	return rows, err
+	return rows, xsql.HideClientPort(err)
 }
 
 // Scan the results of the supplied query into the supplied destination.
@@ -235,7 +235,7 @@ func (c postgresDB) Scan(ctx context.Context, q xsql.Query, dest ...interface{})
 	}
 	defer db.Close() //nolint:errcheck
 
-	return db.QueryRowContext(ctx, q.String, q.Parameters...).Scan(dest...)
+	return xsql.HideClientPort(db.QueryRowContext(ctx, q.String, q.Parameters...).Scan(dest...))
 }
 
 // GetConnectionDetails returns the connection details for a user of this DB
@@ -259,7 +259,7 @@ func (c postgresDB) GetServerVersion(ctx context.Context) (int, error) {
 
 	var version int
 	if err := db.QueryRowContext(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version); err != nil {
-		return 0, err
+		return 0, xsql.HideClientPort(err)
 	}
 
 	return version, nil

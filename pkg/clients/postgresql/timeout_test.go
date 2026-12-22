@@ -19,6 +19,7 @@ package postgresql
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -140,5 +141,33 @@ func TestConnectTimeoutEnvironmentWins(t *testing.T) {
 	t.Setenv("PGCONNECT_TIMEOUT", "1")
 	if returned, _ := selectOne(New(serve(t, silent), "postgres", "disable")); !returned {
 		t.Error("still connecting after 5 s with PGCONNECT_TIMEOUT=1")
+	}
+}
+
+// reset sends a TCP RST after the client writes data.
+func reset(c net.Conn) {
+	_, _ = c.Read(make([]byte, 64))
+	_ = c.(*net.TCPConn).SetLinger(0)
+	_ = c.Close()
+}
+
+// TestConnectErrorTextIsStable checks that repeated failures produce
+// the same error text. A change to the text in the resource's conditions
+// triggers an immediate retry.
+func TestConnectErrorTextIsStable(t *testing.T) {
+	setTimeout(t, 100*time.Millisecond)
+	for name, handle := range map[string]func(net.Conn){"Reset": reset, "Silent": silent} {
+		t.Run(name, func(t *testing.T) {
+			db := New(serve(t, handle), "postgres", "disable")
+			_, first := selectOne(db)
+			_, second := selectOne(db)
+			if first == nil || second == nil || first.Error() != second.Error() {
+				t.Errorf("got errors %v and %v, want identical text", first, second)
+			}
+			var op *net.OpError
+			if !errors.As(first, &op) {
+				t.Errorf("errors.As(%T, *net.OpError) = false", first)
+			}
+		})
 	}
 }
