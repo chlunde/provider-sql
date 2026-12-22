@@ -17,6 +17,7 @@ limitations under the License.
 package setup
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"time"
@@ -32,7 +33,9 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/crossplane-contrib/provider-sql/pkg/clients/xsql"
 	"github.com/crossplane-contrib/provider-sql/pkg/controller/secretwatch"
 )
 
@@ -61,6 +64,37 @@ func SetupGated(mgr ctrl.Manager, o xpcontroller.Options,
 	return nil
 }
 
+// limited uses the retry delay set by a reconcile's sessions.
+// The managed reconciler's usual backoff leaves server slots unused.
+func limited(kind string, r reconcile.Reconciler) reconcile.Reconciler {
+	return reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+		c := &xsql.Caller{Kind: kind}
+		defer c.Free()
+		res, err := r.Reconcile(xsql.WithCaller(ctx, c), req)
+		if err == nil && c.Retry > 0 {
+			return reconcile.Result{RequeueAfter: c.Retry}, nil
+		}
+		return res, err
+	})
+}
+
+// freeing releases the server slot before the final status write.
+// A create keeps its slot during all earlier writes.
+type freeing struct{ client.Client }
+
+func (c freeing) Status() client.SubResourceWriter { return freeingStatus{c.Client.Status()} }
+
+type freeingStatus struct{ client.SubResourceWriter }
+
+func (w freeingStatus) Update(ctx context.Context, o client.Object, opts ...client.SubResourceUpdateOption) error {
+	xsql.Free(ctx)
+	return w.SubResourceWriter.Update(ctx, o, opts...)
+}
+
+type freeingManager struct{ ctrl.Manager }
+
+func (m freeingManager) GetClient() client.Client { return freeing{m.Manager.GetClient()} }
+
 // spread varies each poll interval by ±10%. Otherwise, resources applied
 // or restarted together keep polling in the same second.
 // managed.WithPollJitterHook uses the same time range for every resource.
@@ -85,7 +119,7 @@ func Setup(mgr ctrl.Manager, o xpcontroller.Options, cfg ControllerConfig) error
 		opts = append(opts, managed.WithManagementPolicies())
 	}
 
-	r := managed.NewReconciler(mgr, resource.ManagedKind(cfg.GVK), opts...)
+	r := managed.NewReconciler(freeingManager{mgr}, resource.ManagedKind(cfg.GVK), opts...)
 
 	if err := mgr.Add(statemetrics.NewMRStateRecorder(
 		mgr.GetClient(), o.Logger, o.MetricOptions.MRStateMetrics,
@@ -115,7 +149,7 @@ func Setup(mgr ctrl.Manager, o xpcontroller.Options, cfg ControllerConfig) error
 	// and controller-runtime then Forgets the item, so a failing MR's backoff resets to 1s.
 	// A dozen MRs with bad credentials keep the bucket empty and retry several times a second.
 	// Here each retry is a failed DB login, which can trip lockout policies (see #510).
-	if err := b.Complete(r); err != nil {
+	if err := b.Complete(limited(cfg.GVK.Kind, r)); err != nil {
 		return fmt.Errorf("cannot setup %s controller: %w", cfg.GVK.Kind, err)
 	}
 	return nil

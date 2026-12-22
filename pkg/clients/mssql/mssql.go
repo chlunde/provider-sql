@@ -20,9 +20,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 
+	mssqldb "github.com/microsoft/go-mssqldb"
 	"github.com/pkg/errors"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
@@ -70,6 +72,14 @@ func New(creds map[string][]byte, database string) xsql.DB {
 	}
 }
 
+func (c mssqlDB) open() (*sql.DB, error) {
+	connector, err := mssqldb.NewConnector(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return xsql.Open(net.JoinHostPort(xsql.Host(c.endpoint), c.port), c.dsn, connector), nil
+}
+
 // ExecTx is unsupported in mssql.
 func (c mssqlDB) ExecTx(_ context.Context, _ []xsql.Query) error {
 	return errors.Errorf(errNotSupported, "transactions")
@@ -77,7 +87,7 @@ func (c mssqlDB) ExecTx(_ context.Context, _ []xsql.Query) error {
 
 // Exec the supplied query.
 func (c mssqlDB) Exec(ctx context.Context, q xsql.Query) error {
-	d, err := sql.Open(driverName, c.dsn)
+	d, err := c.open()
 	if err != nil {
 		return err
 	}
@@ -89,7 +99,7 @@ func (c mssqlDB) Exec(ctx context.Context, q xsql.Query) error {
 
 // Query the supplied query.
 func (c mssqlDB) Query(ctx context.Context, q xsql.Query) (*sql.Rows, error) {
-	d, err := sql.Open(driverName, c.dsn)
+	d, err := c.open()
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +110,7 @@ func (c mssqlDB) Query(ctx context.Context, q xsql.Query) (*sql.Rows, error) {
 
 // Scan the results of the supplied query into the supplied destination.
 func (c mssqlDB) Scan(ctx context.Context, q xsql.Query, dest ...interface{}) error {
-	db, err := sql.Open(driverName, c.dsn)
+	db, err := c.open()
 	if err != nil {
 		return err
 	}
@@ -123,7 +133,7 @@ func (c mssqlDB) GetConnectionDetails(username, password string) managed.Connect
 // For example, SQL Server 2022 (16.0.1125) returns 160000 (major*10000 + minor*100).
 // Build number is ignored as it exceeds the encoding range.
 func (c mssqlDB) GetServerVersion(ctx context.Context) (int, error) {
-	db, err := sql.Open(driverName, c.dsn)
+	db, err := c.open()
 	if err != nil {
 		return 0, err
 	}

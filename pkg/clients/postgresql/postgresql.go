@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"strings"
@@ -31,11 +32,13 @@ const (
 // lib/pq uses the context only for the TCP dial. Without a timeout,
 // a hung proxy that accepts TCP but never replies can block a reconcile
 // forever. PGCONNECT_TIMEOUT overrides this default.
+// Reconciles stop the TCP dial after 10 s.
 // https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNECT-CONNECT-TIMEOUT
 var connectTimeout = 10 * time.Second
 
 type postgresDB struct {
 	dsn              string
+	login            string // All settings that determine whether a login succeeds.
 	redacted         string // dsn with the password masked, for error messages
 	endpoint         string
 	port             string
@@ -72,6 +75,7 @@ func newPostgresDB(creds map[string][]byte, database, sslmode string, passwordPr
 	}
 	return postgresDB{
 		dsn:      DSN(username, password, endpoint, port, database, connectionSSLMode(sslmode)),
+		login:    fmt.Sprintln(database, sslmode, creds, passwordProvider != nil),
 		redacted: DSN(username, masked, endpoint, port, database, connectionSSLMode(sslmode)),
 		endpoint: endpoint, port: port, sslmode: sslmode, passwordProvider: passwordProvider,
 	}
@@ -96,9 +100,9 @@ func (c postgresDB) open() (*sql.DB, error) {
 		if err != nil {
 			return nil, err
 		}
-		return sql.OpenDB(connector), nil
+		return c.limited(connector), nil
 	}
-	return sql.OpenDB(&xsql.PasswordConnector{
+	return c.limited(&xsql.PasswordConnector{
 		Password:  c.passwordProvider,
 		SQLDriver: &pq.Driver{},
 		NewConnector: func(password string) (driver.Connector, error) {
@@ -107,6 +111,11 @@ func (c postgresDB) open() (*sql.DB, error) {
 			return pq.NewConnectorConfig(next)
 		},
 	}), nil
+}
+
+// limited opens connector with the server's session and login limits.
+func (c postgresDB) limited(connector driver.Connector) *sql.DB {
+	return xsql.Open(net.JoinHostPort(xsql.Host(c.endpoint), c.port), c.login, connector)
 }
 
 func connectionSSLMode(mode string) string {

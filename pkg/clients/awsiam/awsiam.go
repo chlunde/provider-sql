@@ -135,6 +135,7 @@ func tokenProvider(creds map[string][]byte, region string, awsCreds aws.Credenti
 	if region == "" {
 		return nil, errors.New(errNoRegion)
 	}
+	creds[regionKey] = []byte(region) // Clients use creds to identify shared login failures.
 	address := net.JoinHostPort(xsql.Host(endpoint), port)
 	return func(ctx context.Context) (string, error) {
 		if err := ctx.Err(); err != nil {

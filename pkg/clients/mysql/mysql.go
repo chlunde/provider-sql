@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 
@@ -24,6 +25,7 @@ const (
 
 type mySQLDB struct {
 	dsn              string
+	login            string // All settings that determine whether a login succeeds.
 	endpoint         string
 	port             string
 	tls              string
@@ -46,6 +48,7 @@ func New(creds map[string][]byte, tls *string, binlog *bool, cleartext bool) xsq
 
 	return mySQLDB{
 		dsn:      dsn,
+		login:    fmt.Sprint(dsn, creds),
 		endpoint: endpoint,
 		port:     port,
 		tls:      *tls,
@@ -56,18 +59,24 @@ func New(creds map[string][]byte, tls *string, binlog *bool, cleartext bool) xsq
 func NewWithPasswordProvider(creds map[string][]byte, tls *string, binlog *bool, cleartext bool, password xsql.PasswordProvider) xsql.DB {
 	db := New(creds, tls, binlog, cleartext).(mySQLDB)
 	db.passwordProvider = password
+	db.login += fmt.Sprint(password != nil)
 	return db
 }
 
 func (c mySQLDB) open() (*sql.DB, error) {
+	server := net.JoinHostPort(xsql.Host(c.endpoint), c.port)
 	if c.passwordProvider == nil {
-		return sql.Open("mysql", c.dsn)
+		connector, err := driverMySQL.MySQLDriver{}.OpenConnector(c.dsn)
+		if err != nil {
+			return nil, err
+		}
+		return xsql.Open(server, c.login, connector), nil
 	}
 	cfg, err := driverMySQL.ParseDSN(c.dsn)
 	if err != nil {
 		return nil, err
 	}
-	return sql.OpenDB(&xsql.PasswordConnector{
+	return xsql.Open(server, c.login, &xsql.PasswordConnector{
 		Password:  c.passwordProvider,
 		SQLDriver: &driverMySQL.MySQLDriver{},
 		NewConnector: func(password string) (driver.Connector, error) {
@@ -155,7 +164,7 @@ func (c mySQLDB) GetConnectionDetails(username, password string) managed.Connect
 // GetServerVersion returns the MySQL server version as an integer.
 // For example, MySQL 8.0.35 returns 80035 (major*10000 + minor*100 + patch).
 func (c mySQLDB) GetServerVersion(ctx context.Context) (int, error) {
-	db, err := sql.Open("mysql", c.dsn)
+	db, err := c.open()
 	if err != nil {
 		return 0, err
 	}

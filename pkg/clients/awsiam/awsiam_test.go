@@ -360,3 +360,13 @@ func TestTokenProviderBracketedIPv6(t *testing.T) {
 		t.Errorf("signed host %q, want %q", got, "[fd00::1]:5432")
 	}
 }
+
+// TestRegionIsPartOfTheLogin checks that creds includes the region.
+// Clients use creds to identify shared login failures.
+func TestRegionIsPartOfTheLogin(t *testing.T) {
+	creds := map[string][]byte{"endpoint": []byte("h"), "port": []byte("5432"), "username": []byte("u")}
+	const region = "eu-north-1"
+	if _, err := tokenProvider(creds, region, nil, nil); err != nil || string(creds[regionKey]) != region {
+		t.Errorf("region %q, error %v", creds[regionKey], err)
+	}
+}
