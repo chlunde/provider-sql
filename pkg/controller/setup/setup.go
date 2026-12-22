@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/crossplane-contrib/provider-sql/pkg/controller/secretwatch"
@@ -86,7 +87,7 @@ func Setup(mgr ctrl.Manager, o xpcontroller.Options, cfg ControllerConfig) error
 	// without a RateLimiter, controller-runtime defaults to client-go's 1000s cap.
 	b := ctrl.NewControllerManagedBy(mgr).
 		Named(name).
-		For(cfg.Resource).
+		For(cfg.Resource, builder.WithPredicates(skipStamps)).
 		WithOptions(o.ForControllerRuntime())
 	if cfg.SecretRef != nil {
 		// Registered in the gate callback since the CRD may only appear after start;
