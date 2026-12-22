@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/crossplane-contrib/provider-sql/pkg/clients/xsql"
 	"github.com/lib/pq"
@@ -25,6 +26,13 @@ const (
 	// redactedPassword replaces the password in the DSN that error messages show.
 	redactedPassword = "xxxxx"
 )
+
+// connectTimeout limits connection setup through login.
+// lib/pq uses the context only for the TCP dial. Without a timeout,
+// a hung proxy that accepts TCP but never replies can block a reconcile
+// forever. PGCONNECT_TIMEOUT overrides this default.
+// https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNECT-CONNECT-TIMEOUT
+var connectTimeout = 10 * time.Second
 
 type postgresDB struct {
 	dsn              string
@@ -79,6 +87,9 @@ func (c postgresDB) open() (*sql.DB, error) {
 		// PGSSLROOTCERT must not replace or supplement a ProviderConfig's roots.
 		cfg.SSLMode = pq.SSLMode(c.sslmode)
 		cfg.SSLRootCert = ""
+	}
+	if cfg.ConnectTimeout == 0 {
+		cfg.ConnectTimeout = connectTimeout
 	}
 	if c.passwordProvider == nil {
 		connector, err := pq.NewConnectorConfig(cfg)
