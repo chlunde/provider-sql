@@ -18,6 +18,8 @@ package setup
 
 import (
 	"fmt"
+	"math/rand/v2"
+	"time"
 
 	xpcontroller "github.com/crossplane/crossplane-runtime/v2/pkg/controller"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/event"
@@ -59,6 +61,14 @@ func SetupGated(mgr ctrl.Manager, o xpcontroller.Options,
 	return nil
 }
 
+// spread varies each poll interval by ±10%. Otherwise, resources applied
+// or restarted together keep polling in the same second.
+// managed.WithPollJitterHook uses the same time range for every resource.
+// It can reduce a shorter crossplane.io/poll-interval below 0 and stop polls.
+func spread(_ resource.Managed, d time.Duration) time.Duration {
+	return d + time.Duration((rand.Float64()*0.2-0.1)*float64(d)) //nolint:gosec // not security
+}
+
 // Setup creates the managed resource controller for cfg and adds it to mgr.
 func Setup(mgr ctrl.Manager, o xpcontroller.Options, cfg ControllerConfig) error {
 	name := managed.ControllerName(cfg.GVK.GroupKind().String())
@@ -67,6 +77,7 @@ func Setup(mgr ctrl.Manager, o xpcontroller.Options, cfg ControllerConfig) error
 		cfg.Connector,
 		managed.WithLogger(o.Logger.WithValues("controller", name)),
 		managed.WithPollInterval(o.PollInterval),
+		managed.WithPollIntervalHook(spread),
 		managed.WithRecorder(event.NewAPIRecorder(mgr.GetEventRecorderFor(name))),
 	}
 	opts = append(opts, cfg.ExtraOpts...)
