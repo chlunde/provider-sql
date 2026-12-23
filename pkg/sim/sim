@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Usage: ./sim list | run [SCENARIO...] | kind [SCENARIO...]
+set -eu
+cd "$(dirname "$0")"
+cmd=${1:-list}
+[ $# -gt 0 ] && shift
+case $cmd in
+list) grep -A1 'name: "' scenarios.go | sed -E '/^--$/d; s/^[[:space:]]*(name|asks): "(.*)",$/\2/' ; exit ;;
+run) test=TestSimulated ;;
+kind) test=TestKind; export SIM_KIND=1 ;;
+*) sed -n 2p "$0"; exit 2 ;;
+esac
+# Save results and print the table. A plain go test skips both steps.
+export SIM_TABLE=1 SIM_SCEN="$*" SIM_LABEL="${SIM_LABEL:-$(git branch --show-current)}"
+go test -tags simtest -count=1 -timeout 3h -run "^$test\$"
