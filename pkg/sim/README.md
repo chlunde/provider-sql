@@ -1,24 +1,25 @@
 # PostgreSQL scenario simulator
 
-Trying a retry or rate limit change on kind takes minutes.
-Recovery time also depends on when the fix arrives in the retry cycle.
-The simulator runs the provider's own controllers and work queue in seconds.
-Its table lets you compare login counts and recovery times across branches.
-As controllers change, we must update copied SQL and settings by hand.
-For PostgreSQL client changes, use kind instead.
-**Check each simulated number on kind before you quote it or change a default.**
+How will a retry or rate limit change affect login counts and recovery time?
+The answer can depend on when you fix the problem in the retry cycle.
+Testing different timings on kind takes minutes. The simulator lets you try them
+in seconds with the provider's own controllers, work queue and PostgreSQL client.
+It uses PostgreSQL in Docker and shows results from each branch side by side.
+**Check each simulated result on kind before you quote it or change a default.**
 
 ## Quick start
-Simulated runs use virtual time and stand-ins for the API server and PostgreSQL.
-A kind run uses a real cluster and PostgreSQL in real time. Allow 1 to 10 minutes per scenario.
-For a simulated run, you need Go. Start at the repository root.
+Simulated runs use virtual time and a simulated API server.
+Runs on kind use a real cluster in real time. Allow 1 to 10 minutes per scenario.
+To run the simulator, install Go and Docker. Start at the repository root.
 
     cd pkg/sim
     ./sim list
     ./sim run wrong-password
     ./sim run
 
-Omit the scenario name to run all scenarios. You can also give several names.
+Give one or more scenario names, or omit them to run all scenarios in parallel.
+Running them all takes about 30 s. Each scenario uses its own Docker container.
+The test removes any container named `sim-pg-<scenario>` before and after the run.
 From the root, `go test -tags simtest ./pkg/sim` tests without saving results.
 
 ## Read the table
@@ -30,10 +31,10 @@ The `fixed` phase starts when we correct it.
 |---|---|
 | broken.logins_wrong_password | 1800 |
 | broken.not_ready | 200 |
-| fixed.ready_p50_s | 30.35 |
-| fixed.ready_p99_s | 31.23 |
+| fixed.ready_p50_s | 30.55 |
+| fixed.ready_p99_s | 31.56 |
 
-After 1800 failed logins, all 200 Roles were unready. The median recovery time was 30.35 s.
+After 1800 failed logins, all 200 Roles were unready. The median recovery time was 30.55 s.
 
 - **Check `not_ready` first.** It counts resources seen by the watch
   that lacked Ready or Synced at the end of the phase.
@@ -116,42 +117,45 @@ Use steps from `run.go` in the entry’s `run` function. Mark each phase before 
     r.providerConfig(goodPW)
     r.waitReady(200, 10*time.Minute)
 
-Use distinct phase names. Choose each `hold` so it ends between retries. For a new operation,
-extend `world` and implement it in `simulated.go` and `kind.go`. Unrecognized
-SQL fails the simulated run. Extend `postgres.go` as needed. Test both modes.
+Give each phase a distinct name. Choose each `hold` so it ends between retries.
+Add new operations to `world` and implement them in `simulated.go` and `kind.go`.
+Test both modes.
 
 ## How closely do simulated runs and kind agree?
-Laptop measurements for v0.17.0-rc.0 (`c42356fe`). Each scenario ran on kind
-two or three times, except `wrong-order` and `restart`, which ran four times each.
+We measured v0.17.0-rc.0 (`c42356fe`) on a laptop. On kind, we ran `wrong-order`
+and `restart` at least five times each. We ran the other scenarios three or four times each. The simulator ran three times.
 
 | scenario | metric | kind | simulated |
 |---|---|---|---|
 | wrong-password | failed logins | 1800 | 1800 |
-| | Ready after the fix, p99 | 32.1 s | 31.2 s |
-| new-roles | Ready, p50 | 8.9 - 11.1 s | 12.7 s |
-| | Ready, p99 | 16.2 - 18.0 s | 19.3 s |
-| | logins | 5029 - 5034 | 4858 |
+| | Ready after the fix, p99 | 32.1 s | 31.3 - 31.6 s |
+| new-roles | Ready, p50 | 8.9 - 11.1 s | 10.9 - 11.0 s |
+| | Ready, p99 | 16.2 - 18.2 s | 17.7 s |
+| | logins | 5029 - 5034 | 5014 - 5015 |
 | restart | time until each Role starts a reconcile | 2.4 - 2.8 s | 2.6 s |
-| server-down | reconciles while down | 3000 | 3041 |
-| | Ready after restart, p99 | 31.8 s | 32.3 s |
-| wrong-order | Ready, p50 | 65 - 73 s | 51 s |
+| server-down | reconciles while down | 3000 | 3000 |
+| | Ready after restart, p99 | 31.8 s | 32.0 - 32.1 s |
+| wrong-order | Ready, p50 | 65 - 73 s | 51 or 111 s |
 | | Ready, p99 | 127 - 171 s | 171 s |
-| | logins to missing databases | 265 - 278 | 273 |
+| | logins to missing databases | 260 - 278 | 242 - 246 |
 
-On kind, `wrong-order` p99 was about 130 s twice and 171 s twice. Simulated
-runs gave 171 s each time. A single comparison can differ by a whole retry.
-In two of four `restart` runs on kind, hundreds of reads failed with `EOF`.
-The cause is unknown. Check the provider log.
+The largest difference was in `wrong-order`. On kind, p99 was about 130 s or 171 s.
+It was 171 s in every simulated run. The difference can span a full retry interval.
+In some `restart` runs on kind, hundreds of logins failed with `EOF`. The provider
+opens a connection for each call, and Docker had no free ports for a while.
+Check the provider log for `EOF`, and wait a minute between runs.
 
 ## Limits
-- Simulated runs replace `pkg/clients/postgresql` and ignore `max_connections`.
-- Keep each `sim_seam.go` in sync with its controller's `Setup`.
-  Match `options` in `manager.go` to the defaults in `cmd/provider/main.go`.
+- Virtual time ignores actual query times. A successful login and its statements
+  cost 6 ms of simulated CPU time. `CREATE DATABASE` costs extra.
+- Virtual time stops while a connection waits for PostgreSQL. A pending read
+  between calls could stop it indefinitely, for example after `LISTEN`.
+- Match `options` in `manager.go` to the defaults in `cmd/provider/main.go`.
 - Scenarios cover cluster-scoped PostgreSQL Roles, Databases, Schemas and Grants.
   They omit MySQL, MSSQL, namespaced resources, Extension and DefaultPrivileges.
 - Simulated runs omit the ProviderConfig controller and the API cost of Events.
-  They use laptop timings from kind. Watch events arrive in queue order with
-  a simulated delay of 0.3 ms. This misses races between watches.
+  Timings come from a laptop running kind. Each informer receives watch events
+  in order after a simulated delay of 0.3 ms. This can miss races between watches.
 
 ## Where to look
 - `doc.go` diagrams both modes.
@@ -163,8 +167,7 @@ The cause is unknown. Check the provider log.
 - `simulated.go` sets timings and connects the simulated services.
 - `kind.go` runs the provider, watches resources and reads logs.
 - `manager.go` starts controllers and counts reconcile starts.
-- The four `sim_seam.go` files copy settings for Database, Grant, Role and Schema.
-- `apiserver.go` stores objects and delivers watch events.
-- `index.go` handles cache lookups and field indexes.
-- `postgres.go` simulates sessions, SQL and catalog reads.
+- `apiserver.go` stores objects and sends watch events to client-go informers.
+- `postgres.go` starts PostgreSQL, simulates login delays and counts logins.
+- `sim_seam.go` in `pkg/clients/postgresql` lets `postgres.go` open the connections.
 - `self_test.go` tests the simulator.

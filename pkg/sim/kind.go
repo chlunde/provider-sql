@@ -19,8 +19,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -32,6 +30,7 @@ const (
 	metricsAddr = "127.0.0.1:18090"
 	cluster     = "sim"
 	pgName      = "sim-pg" // Docker container name
+	kindPGPort  = 15541
 )
 
 // kind runs the provider from this checkout on the host. It connects to
@@ -95,7 +94,7 @@ func newKind(ctx context.Context, rec *record, dir, log string) (_ *kind, err er
 		if n := meta.LenList(l); n > 0 {
 			return nil, fmt.Errorf("found %d objects in %T. Use an empty kind cluster named sim", n, l)
 		}
-		go k.watch(l)
+		go watchReady(k.ctx, k.c, l, rec)
 	}
 	return k, nil
 }
@@ -111,40 +110,16 @@ func sh(ctx context.Context, name string, args ...string) (string, error) {
 	return string(out), nil
 }
 
-// lists defines which resources must be absent at startup and the order
-// in which cleanup deletes them.
-func lists() []client.ObjectList {
-	return []client.ObjectList{&pgv1.GrantList{}, &pgv1.SchemaList{}, &pgv1.DatabaseList{}, &pgv1.RoleList{},
-		&pgv1.ProviderConfigUsageList{}, &pgv1.ProviderConfigList{}}
-}
-
-// watch records Ready and Synced changes. The API server can close the
-// watch, so retry when it ends. This loop does not request a fresh list.
-func (k *kind) watch(l client.ObjectList) {
-	wait.Until(func() {
-		w, err := k.c.Watch(k.ctx, l)
-		if err != nil {
-			return
-		}
-		for ev := range w.ResultChan() {
-			if o, ok := ev.Object.(client.Object); ok && ev.Type != watch.Deleted {
-				k.rec.seen(o)
-			}
-		}
-	}, 100*time.Millisecond, k.ctx.Done())
-}
-
 func (k *kind) put(ctx context.Context, o client.Object) error { return upsert(ctx, k.c, o) }
 
+func (k *kind) pgPort() int { return kindPGPort }
+
 func (k *kind) startServer() error {
-	args := []string{"start", pgName}
 	if k.pgLog == nil {
-		_, _ = sh(k.ctx, "docker", "rm", "-fv", pgName) // Remove any container left by a stopped run.
-		args = []string{"run", "-d", "--name", pgName, "-p", fmt.Sprintf("127.0.0.1:%d:5432", pgPort),
-			"-e", "POSTGRES_PASSWORD=" + goodPW, "postgres:17", "-c", "max_connections=500",
-			"-c", "log_connections=on", "-c", "log_disconnections=on", "-c", "log_line_prefix=[%p] "}
-	}
-	if _, err := sh(k.ctx, "docker", args...); err != nil {
+		if err := startPostgres(k.ctx, pgName, fmt.Sprintf("127.0.0.1:%d:5432", kindPGPort)); err != nil {
+			return err
+		}
+	} else if _, err := sh(k.ctx, "docker", "start", pgName); err != nil {
 		return err
 	}
 	since, err := sh(k.ctx, "docker", "inspect", "-f", "{{.State.StartedAt}}", pgName)
@@ -152,18 +127,10 @@ func (k *kind) startServer() error {
 		return err
 	}
 	k.pgLog, err = k.start(exec.CommandContext(k.ctx, "docker", "logs", "-f", "--since="+strings.TrimSpace(since), pgName), k.pgLine())
-	for start := time.Now(); err == nil; time.Sleep(100 * time.Millisecond) {
-		// Check TCP because the temporary server that initializes the
-		// database on first start accepts only socket connections.
-		_, down := sh(k.ctx, "docker", "exec", pgName, "pg_isready", "-U", "postgres", "-h", "127.0.0.1")
-		if down == nil {
-			return nil
-		}
-		if time.Since(start) > time.Minute {
-			return down
-		}
+	if err != nil {
+		return err
 	}
-	return err
+	return waitPostgres(k.ctx, pgName)
 }
 
 func (k *kind) stopServer() error {
@@ -313,7 +280,7 @@ func (k *kind) close() {
 	k.stopProvider()
 	k.cancel()
 	ctx := context.Background()
-	_, _ = sh(ctx, "docker", "rm", "-fv", pgName)
+	removePostgres(pgName)
 	for _, l := range lists() {
 		if err := k.c.List(ctx, l); err != nil {
 			k.rec.fail(err)

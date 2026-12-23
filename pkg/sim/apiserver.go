@@ -4,24 +4,20 @@ package sim
 
 import (
 	"context"
-	"errors"
 	"reflect"
-	"slices"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/watch"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
@@ -31,28 +27,17 @@ import (
 	pgv1 "github.com/crossplane-contrib/provider-sql/apis/cluster/postgresql/v1alpha1"
 )
 
-type event struct {
-	at  time.Time
-	obj client.Object
-}
-
-// apiServer stores objects and sends watch events to the cache and provider.
+// apiServer uses controller-runtime's fake client to store objects.
+// It delays provider writes and watch events for client-go informers.
 type apiServer struct {
 	cpu    chan struct{} // Shared by API writes and PostgreSQL. See useCPU.
 	scheme *runtime.Scheme
+	mapper meta.RESTMapper
 	store  client.WithWatch // current objects
-	kube   client.Client    // cached reads and timed writes
-
-	mu       sync.Mutex
-	cache    map[schema.GroupKind]toolscache.Indexer
-	handlers map[schema.GroupKind][]toolscache.ResourceEventHandler
-	events   chan event
-	seen     func(o client.Object) // Records each event after the cache update.
 }
 
 func newScheme() *runtime.Scheme {
-	// Keep the scheme small. The simulated client rebuilds a RESTMapper
-	// for all registered types on each write.
+	// Keep the scheme small. newAPIServer maps every registered type.
 	s := runtime.NewScheme()
 	if err := pgv1.SchemeBuilder.AddToScheme(s); err != nil {
 		panic(err)
@@ -64,19 +49,29 @@ func newScheme() *runtime.Scheme {
 
 func newAPIServer(cpu chan struct{}) *apiServer {
 	scheme := newScheme()
-	s := &apiServer{
-		cpu:    cpu,
-		scheme: scheme,
-		cache:  map[schema.GroupKind]toolscache.Indexer{},
-		events: make(chan event, 100_000),
+	mapper := meta.NewDefaultRESTMapper(nil)
+	for gvk := range scheme.AllKnownTypes() {
+		scope := meta.RESTScopeRoot
+		if gvk.Group == corev1.GroupName {
+			scope = meta.RESTScopeNamespace
+		}
+		mapper.Add(gvk, scope)
 	}
-	s.forget()
-	s.store = fake.NewClientBuilder().WithScheme(scheme).
+	return &apiServer{cpu: cpu, scheme: scheme, mapper: mapper, store: fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&pgv1.Role{}, &pgv1.Database{}, &pgv1.Grant{}, &pgv1.Schema{},
-			&pgv1.ProviderConfig{}).Build()
-	s.kube = interceptor.NewClient(s.store, interceptor.Funcs{
-		Get:               s.get,
-		List:              s.list,
+			&pgv1.ProviderConfig{}).Build()}
+}
+
+// client returns a client that reads from the provider's informer cache
+// and writes to the store.
+func (s *apiServer) client(cache client.Reader) client.Client {
+	return interceptor.NewClient(s.store, interceptor.Funcs{
+		Get: func(ctx context.Context, _ client.WithWatch, k client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			return cache.Get(ctx, k, o, opts...)
+		},
+		List: func(ctx context.Context, _ client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+			return cache.List(ctx, l, opts...)
+		},
 		Create:            s.create,
 		Update:            s.update,
 		Patch:             s.patch,
@@ -84,26 +79,75 @@ func newAPIServer(cpu chan struct{}) *apiServer {
 		SubResourceUpdate: s.subUpdate,
 		SubResourcePatch:  s.subPatch,
 	})
-	return s
 }
 
-// gk returns the group and kind of an object or the items in a list.
-func (s *apiServer) gk(o runtime.Object) schema.GroupKind {
+// informer builds a client-go informer that lists and watches the store.
+// Even metadata-only informers receive full objects. The Secret handler
+// uses only the key.
+func (s *apiServer) informer(_ toolscache.ListerWatcher, o runtime.Object, resync time.Duration, ix toolscache.Indexers) toolscache.SharedIndexInformer {
 	gvk, err := apiutil.GVKForObject(o, s.scheme)
 	if err != nil {
 		panic(err)
 	}
-	return schema.GroupKind{Group: gvk.Group, Kind: strings.TrimSuffix(gvk.Kind, "List")}
+	create := func(kind string) runtime.Object {
+		o, err := s.scheme.New(gvk.GroupVersion().WithKind(kind))
+		if err != nil {
+			panic(err)
+		}
+		return o
+	}
+	// Start the watch before listing objects to avoid missing events.
+	var events watch.Interface
+	lw := &toolscache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, _ metav1.ListOptions) (runtime.Object, error) {
+			l := create(gvk.Kind + "List").(client.ObjectList)
+			var err error
+			if events, err = s.watch(ctx, l); err != nil {
+				return nil, err
+			}
+			return l, s.store.List(ctx, l)
+		},
+		WatchFuncWithContext: func(context.Context, metav1.ListOptions) (watch.Interface, error) {
+			return events, nil
+		},
+	}
+	return toolscache.NewSharedIndexInformer(toolscache.ToListWatcherWithWatchListSemantics(lw, s), create(gvk.Kind), resync, ix)
 }
 
-func (s *apiServer) get(_ context.Context, _ client.WithWatch, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-	gk := s.gk(obj)
-	c, found, _ := s.indexer(gk).GetByKey(toolscache.NewObjectName(k.Namespace, k.Name).String())
-	if !found {
-		return apierrors.NewNotFound(schema.GroupResource{Group: gk.Group, Resource: gk.Kind}, k.Name)
+// IsWatchListSemanticsUnSupported tells informers to request a separate
+// list and watch. The fake client cannot stream a list.
+func (s *apiServer) IsWatchListSemanticsUnSupported() bool { return true }
+
+// watch delays each event from the store by costs.WatchDelay.
+func (s *apiServer) watch(ctx context.Context, l client.ObjectList) (watch.Interface, error) {
+	src, err := s.store.Watch(ctx, l)
+	if err != nil {
+		return nil, err
 	}
-	reflect.ValueOf(obj).Elem().Set(reflect.ValueOf(c.(client.Object).DeepCopyObject()).Elem())
-	return nil
+	context.AfterFunc(ctx, src.Stop)
+	type late struct {
+		at time.Time
+		ev watch.Event
+	}
+	q, out := make(chan late, 100_000), make(chan watch.Event)
+	go func() { // Drain the store's buffer promptly. It holds 100 events.
+		defer close(q)
+		for ev := range src.ResultChan() {
+			q <- late{time.Now().Add(costs.WatchDelay), ev}
+		}
+	}()
+	go func() {
+		defer close(out)
+		for e := range q {
+			time.Sleep(time.Until(e.at))
+			select {
+			case out <- e.ev:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return watch.NewProxyWatcher(out), nil
 }
 
 // useCPU holds a simulated core for d. The API server, etcd and PostgreSQL
@@ -116,34 +160,29 @@ func useCPU(cpu chan struct{}, d time.Duration) {
 }
 
 // write charges the API delay before it checks for cancellation.
-// Only a successful change should trigger a watch event.
-func (s *apiServer) write(ctx context.Context, obj client.Object, do func() (bool, error)) error {
+func (s *apiServer) write(ctx context.Context, do func() error) error {
 	useCPU(s.cpu, costs.APIWrite)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	changed, err := do()
-	if err == nil && changed {
-		s.emit(ctx, obj)
-	}
-	return err
+	return do()
 }
 
 // replace skips updates and patches if the object looks unchanged.
 // For a patch, the caller must also change the object, as Crossplane's
 // reference resolver does.
 func (s *apiServer) replace(ctx context.Context, obj client.Object, status bool, do func() error) error {
-	return s.write(ctx, obj, func() (bool, error) {
+	return s.write(ctx, func() error {
 		if cur, same := s.noop(ctx, obj, status); same {
 			reflect.ValueOf(obj).Elem().Set(reflect.ValueOf(cur).Elem())
-			return false, nil
+			return nil
 		}
-		return true, do()
+		return do()
 	})
 }
 
 func (s *apiServer) create(ctx context.Context, c client.WithWatch, obj client.Object, o ...client.CreateOption) error {
-	return s.write(ctx, obj, func() (bool, error) { return true, c.Create(ctx, obj, o...) })
+	return s.write(ctx, func() error { return c.Create(ctx, obj, o...) })
 }
 
 func (s *apiServer) update(ctx context.Context, c client.WithWatch, obj client.Object, o ...client.UpdateOption) error {
@@ -168,14 +207,12 @@ func (s *apiServer) patch(ctx context.Context, c client.WithWatch, obj client.Ob
 	return s.replace(ctx, obj, false, func() error { return c.Patch(ctx, obj, p, o...) })
 }
 
-// Reject deletes and subresource patches until we can send watch events
-// for them. Passing them straight to the store would leave the cache stale.
-func (s *apiServer) delete(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
-	return errors.New("simulated API server does not support Delete")
+func (s *apiServer) delete(ctx context.Context, c client.WithWatch, obj client.Object, o ...client.DeleteOption) error {
+	return s.write(ctx, func() error { return c.Delete(ctx, obj, o...) })
 }
 
-func (s *apiServer) subPatch(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
-	return errors.New("simulated API server does not support subresource patches")
+func (s *apiServer) subPatch(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, o ...client.SubResourcePatchOption) error {
+	return s.write(ctx, func() error { return c.SubResource(sub).Patch(ctx, obj, p, o...) })
 }
 
 // noop compares the supplied object with the stored object. It ignores
@@ -214,55 +251,6 @@ func fields(o client.Object) map[string]any {
 	return m
 }
 
-// emit reads the object back so the event reflects what the server stored.
-func (s *apiServer) emit(ctx context.Context, obj client.Object) {
-	cur := obj.DeepCopyObject().(client.Object)
-	if err := s.store.Get(ctx, client.ObjectKeyFromObject(obj), cur); err != nil {
-		return
-	}
-	s.events <- event{at: time.Now().Add(costs.WatchDelay), obj: cur}
-}
-
-// inform delivers events in queue order.
-func (s *apiServer) inform(ctx context.Context) {
-	for {
-		var e event
-		select {
-		case <-ctx.Done():
-			return
-		case e = <-s.events:
-		}
-		time.Sleep(time.Until(e.at))
-		// Update the cache first so handlers can find this object in a list.
-		gk := s.gk(e.obj)
-		ix := s.indexer(gk)
-		old, had, _ := ix.Get(e.obj)
-		_ = ix.Update(e.obj)
-		s.seen(e.obj)
-		s.mu.Lock()
-		hs := slices.Clone(s.handlers[gk])
-		s.mu.Unlock()
-		for _, h := range hs {
-			if !had {
-				h.OnAdd(e.obj, false)
-				continue
-			}
-			h.OnUpdate(old, e.obj)
-		}
-	}
-}
-
-// handle replays cached objects as initial list entries so the work queue
-// can give them lower priority.
-func (s *apiServer) handle(gk schema.GroupKind, h toolscache.ResourceEventHandler) {
-	s.mu.Lock()
-	s.handlers[gk] = append(s.handlers[gk], h)
-	s.mu.Unlock()
-	for _, o := range s.indexer(gk).List() {
-		h.OnAdd(o, true)
-	}
-}
-
 func (s *apiServer) put(ctx context.Context, o client.Object) error {
 	// The simulated client leaves the UID empty. The provider uses the
 	// resource UID as the name of its ProviderConfigUsage.
@@ -272,9 +260,5 @@ func (s *apiServer) put(ctx context.Context, o client.Object) error {
 	if mr, ok := o.(resource.Managed); ok { // Supply the CRD default.
 		mr.SetManagementPolicies(xpv2.ManagementPolicies{xpv2.ManagementActionAll})
 	}
-	if err := upsert(ctx, s.store, o); err != nil {
-		return err
-	}
-	s.emit(ctx, o)
-	return nil
+	return upsert(ctx, s.store, o)
 }

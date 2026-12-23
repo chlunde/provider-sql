@@ -51,9 +51,19 @@ func selected() []scenario {
 func TestSimulated(t *testing.T) {
 	for _, sc := range selected() {
 		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+			name := pgName + "-" + sc.name
+			t.Cleanup(func() { removePostgres(name) })
+			if err := startPostgres(t.Context(), name, "127.0.0.1::5432"); err != nil {
+				t.Fatal(err)
+			}
+			port, err := publishedPort(t.Context(), name)
+			if err != nil {
+				t.Fatal(err)
+			}
 			synctest.Test(t, func(t *testing.T) {
 				rec := newRecord()
-				save(t, sc, "sim", play(t, sc, newSimulated(t.Context(), rec), rec))
+				save(t, sc, "sim", play(t, sc, newSimulated(t.Context(), rec, port), rec))
 			})
 		})
 	}

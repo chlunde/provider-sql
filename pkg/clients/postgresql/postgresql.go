@@ -26,6 +26,9 @@ const (
 	redactedPassword = "xxxxx"
 )
 
+// dialer opens connections in the simulator. It is nil in the provider.
+var dialer pq.Dialer
+
 type postgresDB struct {
 	dsn              string
 	redacted         string // dsn with the password masked, for error messages
@@ -84,6 +87,9 @@ func (c postgresDB) open() (*sql.DB, error) {
 		connector, err := pq.NewConnectorConfig(cfg)
 		if err != nil {
 			return nil, err
+		}
+		if dialer != nil {
+			connector.Dialer(dialer)
 		}
 		return sql.OpenDB(connector), nil
 	}

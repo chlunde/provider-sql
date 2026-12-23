@@ -16,6 +16,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -26,14 +28,13 @@ const (
 	goodPW = "rootpass"
 	badPW  = "WRONG"
 
-	pgPort = 15541 // Host port for PostgreSQL on 127.0.0.1.
-
 	pcName = "sim" // Shared name of the ProviderConfig and its Secret.
 )
 
 // world defines the operations that simulated runs and kind runs share.
 type world interface {
 	put(ctx context.Context, o client.Object) error // Create or update the object.
+	pgPort() int                                    // Host port for PostgreSQL on 127.0.0.1.
 	startServer() error                             // PostgreSQL keeps its data across restarts.
 	stopServer() error
 	startProvider(poll time.Duration) error
@@ -117,7 +118,7 @@ func (r *run) providerConfig(password string) {
 			xpv2.CredentialsSecretUserKey:     []byte("postgres"),
 			xpv2.CredentialsSecretPasswordKey: []byte(password),
 			xpv2.CredentialsSecretEndpointKey: []byte("127.0.0.1"),
-			xpv2.CredentialsSecretPortKey:     []byte(strconv.Itoa(pgPort)),
+			xpv2.CredentialsSecretPortKey:     []byte(strconv.Itoa(r.w.pgPort())),
 		}}))
 	r.must(r.w.put(r.t.Context(), pc))
 }
@@ -137,6 +138,30 @@ func upsert(ctx context.Context, c client.Client, o client.Object) error {
 	o.SetUID(old.GetUID())
 	o.SetFinalizers(old.GetFinalizers())
 	return c.Update(ctx, o)
+}
+
+// lists returns the resource types in cleanup order. The kind cluster
+// must have no objects of these types at startup.
+func lists() []client.ObjectList {
+	return []client.ObjectList{&pgv1.GrantList{}, &pgv1.SchemaList{}, &pgv1.DatabaseList{}, &pgv1.RoleList{},
+		&pgv1.ProviderConfigUsageList{}, &pgv1.ProviderConfigList{}}
+}
+
+// watchReady tracks the Ready and Synced conditions. If the watch ends,
+// it starts another watch without requesting a fresh list.
+func watchReady(ctx context.Context, c client.WithWatch, l client.ObjectList, rec *record) {
+	wait.Until(func() {
+		w, err := c.Watch(ctx, l)
+		if err != nil {
+			return
+		}
+		defer context.AfterFunc(ctx, w.Stop)() // The fake client's watch ignores ctx.
+		for ev := range w.ResultChan() {
+			if o, ok := ev.Object.(client.Object); ok && ev.Type != watch.Deleted {
+				rec.seen(o)
+			}
+		}
+	}, 100*time.Millisecond, ctx.Done())
 }
 
 func ref(name string) *xpv2.Reference { return &xpv2.Reference{Name: name} }

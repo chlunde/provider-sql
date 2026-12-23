@@ -5,18 +5,15 @@ package sim
 import (
 	"context"
 	"errors"
-	"maps"
 	"os/exec"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/lib/pq"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	pgv1 "github.com/crossplane-contrib/provider-sql/apis/cluster/postgresql/v1alpha1"
-	"github.com/crossplane-contrib/provider-sql/pkg/clients/xsql"
 )
 
 // The ProviderConfig controller also logs "Reconciling" when resources
@@ -33,54 +30,18 @@ func TestKindOf(t *testing.T) {
 	}
 }
 
-// TestStatements checks PostgreSQL error codes and login counts.
-// A statement can fail after a successful login.
-func TestStatements(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		rec := newRecord()
-		h := newPGServer(rec, make(chan struct{}, 1))
-		defer h.rows.Close() //nolint:errcheck
-		h.setUp(true)
-		for _, c := range []struct{ pw, db, q, code string }{
-			{badPW, "postgres", `CREATE ROLE "r"`, "28P01"},
-			{goodPW, "d", `CREATE ROLE "r"`, "3D000"},
-			{goodPW, "postgres", `GRANT CONNECT ON DATABASE "d" TO "r"`, "42704"},
-			{goodPW, "postgres", `CREATE ROLE "r"`, ""},
-			{goodPW, "postgres", `CREATE ROLE "r"`, "42710"},
-			{goodPW, "postgres", `GRANT CONNECT ON DATABASE "d" TO "r"`, "3D000"},
-			{goodPW, "postgres", `CREATE DATABASE "d" OWNER "nobody"`, "42704"},
-			{goodPW, "postgres", `CREATE DATABASE "d" OWNER "r"`, ""},
-			{goodPW, "d", `GRANT CONNECT ON DATABASE "d" TO "r"`, ""},
-		} {
-			got := ""
-			var e *pq.Error
-			if err := login(h, c.pw, c.db).Exec(t.Context(), xsql.Query{String: c.q}); errors.As(err, &e) {
-				got = string(e.Code)
-			}
-			if got != c.code {
-				t.Errorf("%s: got PostgreSQL error code %q, want %q", c.q, got, c.code)
-			}
+// TestOutcome checks sample login replies from PostgreSQL 17.
+func TestOutcome(t *testing.T) {
+	for in, want := range map[string]string{
+		"R\x00\x00\x00\x17\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00":                            "",
+		"E\x00\x00\x00\x40SFATAL\x00VFATAL\x00C28P01\x00Mpassword":                          failPW,
+		"R\x00\x00\x00\x08\x00\x00\x00\x00E\x00\x00\x00\x40SFATAL\x00VFATAL\x00C3D000\x00M": failNoDB,
+		"R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I":                               okLogin,
+	} {
+		if got := outcome([]byte(in)); got != want {
+			t.Errorf("outcome(%q) = %q, want %q", in, got, want)
 		}
-		h.setUp(false)
-		if err := login(h, goodPW, "postgres").Exec(t.Context(), xsql.Query{String: `CREATE ROLE "x"`}); !errors.Is(err, errRefused) {
-			t.Errorf("server down: got %v, want connection refused", err)
-		}
-		h.setUp(true)
-		n := map[string]int{}
-		for k, ts := range rec.logins {
-			n[k] = len(ts)
-		}
-		if want := map[string]int{okLogin: 7, failPW: 1, failNoDB: 1}; !maps.Equal(n, want) || rec.failed() != nil {
-			t.Errorf("got logins %v, want %v and no run error (got %v)", n, want, rec.failed())
-		}
-		if err := login(h, goodPW, "postgres").Exec(t.Context(), xsql.Query{String: "VACUUM"}); err == nil || rec.failed() == nil {
-			t.Error("unsupported VACUUM must return an error and fail the run")
-		}
-	})
-}
-
-func login(h *pgServer, pw, db string) xsql.DB {
-	return &fakeDB{h: h, db: db, creds: map[string][]byte{"password": []byte(pw)}}
+	}
 }
 
 // TestWrites checks that unchanged updates produce no watch event, stale
@@ -89,10 +50,17 @@ func TestWrites(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		w := newAPIServer(make(chan struct{}, 1))
+		s := newAPIServer(make(chan struct{}, 1))
+		w, err := s.watch(ctx, &pgv1.RoleList{})
+		if err != nil {
+			t.Fatal(err)
+		}
 		events := 0
-		w.seen = func(client.Object) { events++ }
-		go w.inform(ctx)
+		go func() {
+			for range w.ResultChan() {
+				events++
+			}
+		}()
 		step := func(what string, err error, want int) {
 			time.Sleep(time.Second)
 			synctest.Wait()
@@ -100,27 +68,29 @@ func TestWrites(t *testing.T) {
 				t.Errorf("%s: got error %v and %d events, want no error and %d events", what, err, events, want)
 			}
 		}
-		step("create", w.put(ctx, roles(1)[0]), 1)
+		kube := s.client(s.store)
+		step("create", s.put(ctx, roles(1)[0]), 1)
 		o := &pgv1.Role{}
-		if err := w.kube.Get(ctx, client.ObjectKey{Name: "r-0000"}, o); err != nil {
+		if err := kube.Get(ctx, client.ObjectKey{Name: "r-0000"}, o); err != nil {
 			t.Fatal(err)
 		}
 		stale := o.DeepCopy()
-		step("update unchanged object", w.kube.Update(ctx, o), 1)
-		step("update unchanged status", w.kube.Status().Update(ctx, o), 1)
+		step("update unchanged object", kube.Update(ctx, o), 1)
+		step("update unchanged status", kube.Status().Update(ctx, o), 1)
 		o.Spec.ProviderConfigReference.Name = "b"
-		step("change ProviderConfig reference", w.kube.Update(ctx, o), 2)
+		step("change ProviderConfig reference", kube.Update(ctx, o), 2)
 		stale.Spec.ProviderConfigReference.Name = "c"
-		if err := w.kube.Update(ctx, stale); !apierrors.IsConflict(err) {
+		if err := kube.Update(ctx, stale); !apierrors.IsConflict(err) {
 			t.Errorf("stale resourceVersion: got %v, want conflict", err)
 		}
 
 		dead, kill := context.WithCancel(ctx)
 		kill()
 		o.Spec.ProviderConfigReference.Name = "c"
-		if err := w.kube.Update(dead, o); !errors.Is(err, context.Canceled) {
+		if err := kube.Update(dead, o); !errors.Is(err, context.Canceled) {
 			t.Errorf("canceled write: got %v, want context.Canceled", err)
 		}
+		step("delete", kube.Delete(ctx, o), 3)
 	})
 }
 
@@ -185,5 +155,21 @@ func TestLostOutput(t *testing.T) {
 		if failed := k.rec.failed() != nil; failed == ending {
 			t.Errorf("expected exit = %v, run failed = %v, want opposite values", ending, failed)
 		}
+	}
+}
+
+// TestStart starts the provider many times. If controllers run before Setup
+// is done, one waits for its cache with a lock that Setup needs. Virtual time
+// then stops and the test hangs.
+func TestStart(t *testing.T) {
+	for range 200 {
+		synctest.Test(t, func(t *testing.T) {
+			w := newSimulated(t.Context(), newRecord(), 0)
+			if err := w.startProvider(time.Minute); err != nil {
+				t.Error(err)
+			}
+			time.Sleep(time.Second)
+			w.close()
+		})
 	}
 }
